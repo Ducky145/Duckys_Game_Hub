@@ -1,0 +1,296 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>Mini Block City — WITH Metro</title>
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<style>
+  html,body{height:100%;margin:0;overflow:hidden;background:#87CEEB;font-family:Arial,Helvetica,sans-serif}
+  #hud{position:absolute;left:12px;top:12px;background:rgba(255,255,255,0.9);padding:8px;border-radius:6px;z-index:5}
+  #hotbar{position:absolute;left:50%;transform:translateX(-50%);bottom:12px;display:flex;gap:8px;z-index:5}
+  .slot{width:64px;height:64px;background:rgba(255,255,255,0.9);display:flex;align-items:center;justify-content:center;border:2px solid rgba(0,0,0,0.15);cursor:pointer;font-weight:700}
+  .sel{border-color:gold;box-shadow:0 0 12px rgba(255,200,0,0.5)}
+  #msg{position:absolute;right:12px;top:12px;background:rgba(0,0,0,0.45);color:#fff;padding:8px;border-radius:6px;z-index:5}
+  #minimap{position:absolute;right:12px;bottom:12px;background:rgba(0,0,0,0.55);padding:8px;border-radius:6px;color:#fff;z-index:5}
+  canvas{display:block}
+</style>
+</head>
+<body>
+  <div id="hud">Click to lock pointer. WASD + mouse to move. Space jump. E to board/exit trains. 1–3 toggle minimap</div>
+  <div id="msg">Mini Block City + Metro</div>
+  <div id="hotbar"></div>
+  <div id="minimap"><canvas id="map" width="220" height="160"></canvas><div id="eta" style="text-align:center;color:#fff;margin-top:6px">Next: —</div></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/three@0.154.0/build/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.154.0/examples/js/controls/PointerLockControls.js"></script>
+
+<script>
+/*
+Playable 3D block city with metro (PlayCode-ready).
+- Pointer lock controls (click canvas).
+- Two metro lines: City and Village (Village includes Aradhapur & Sikhanjipur).
+- Underground tunnels, stations, trains, boarding (E).
+- Minimap & ETA.
+This is a compact, low-poly prototype tuned for browser performance.
+*/
+
+// ---------------- Settings ----------------
+const SCALE = 2;
+const STATION_DEPTH = -6;
+const TRAIN_SPEED = 6;
+const WORLD_W = 24, WORLD_D = 24, WORLD_H = 10;
+
+// ---------------- Three.js setup ----------------
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87CEEB);
+const camera = new THREE.PerspectiveCamera(75, innerWidth/innerHeight, 0.1, 1000);
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+
+const ambient = new THREE.AmbientLight(0xffffff, 0.6); scene.add(ambient);
+const sun = new THREE.DirectionalLight(0xffffff, 0.8); sun.position.set(30,60,10); scene.add(sun);
+
+// PointerLock controls (PlayCode)
+const controls = new THREE.PointerLockControls(camera, renderer.domElement);
+document.addEventListener('click', ()=>{ if(!controls.isLocked) controls.lock(); });
+scene.add(controls.getObject());
+
+// Ground and simple city surface
+(function buildSurface(){
+  const surf = new THREE.Group();
+  scene.add(surf);
+  const roadGap = 6;
+  const tile = 1 * SCALE;
+  for(let z=0; z<WORLD_D; z++){
+    for(let x=0; x<WORLD_W; x++){
+      const wx = (x - WORLD_W/2) * tile, wz = (z - WORLD_D/2) * tile;
+      const color = ((x%roadGap===0)||(z%roadGap===0)) ? 0x333333 : 0x88cc88;
+      const b = new THREE.Mesh(new THREE.BoxGeometry(tile,0.2,tile), new THREE.MeshStandardMaterial({color}));
+      b.position.set(wx, 0, wz); surf.add(b);
+    }
+  }
+})();
+
+// ---------------- Network: 2 lines, City & Village ----------------
+const lines = [];
+function station(en, hi, x, z){ return {en, hi, x, z}; }
+(function defineNetwork(){
+  const City = {id:'City', color:0xd42b28, stations:[]};
+  City.stations.push(station('Central','सेंट्रल',0,0));
+  City.stations.push(station('Market','बाज़ार',6,0));
+  City.stations.push(station('Harbour','हार्बर',10,6));
+  City.stations.push(station('South Bay','साउथ बे',6,10));
+  lines.push(City);
+
+  const Village = {id:'Village', color:0x2b60d4, stations:[]};
+  Village.stations.push(station('Central','सेंट्रल',0,0));
+  Village.stations.push(station('Greenfield','ग्रीनफील्ड',5,-8));
+  Village.stations.push(station('Aradhapur','अराधापुर',10,-12));
+  Village.stations.push(station('Sikhanjipur','सिखांजिकपुर',14,-10));
+  Village.stations.push(station('Riverbend','रिवरबेंड',8,-2));
+  lines.push(Village);
+})();
+
+// Materials & helper
+function textSprite(line1, line2) {
+  const c = document.createElement('canvas'); c.width=512; c.height=128;
+  const ctx = c.getContext('2d'); ctx.fillStyle='white'; ctx.fillRect(0,0,c.width,c.height);
+  ctx.fillStyle='#000'; ctx.font='36px Arial'; ctx.textAlign='center'; ctx.fillText(line1, c.width/2, 44);
+  ctx.font='26px Arial'; ctx.fillText(line2, c.width/2, 90);
+  const tex = new THREE.CanvasTexture(c); const mat = new THREE.SpriteMaterial({map:tex});
+  const sp = new THREE.Sprite(mat); sp.scale.set(4,1,1); return sp;
+}
+
+// Stations & tunnels
+const stationGroup = new THREE.Group(); scene.add(stationGroup);
+const trackGroup = new THREE.Group(); scene.add(trackGroup);
+function buildStationsAndTracks(){
+  for(const line of lines){
+    // waypoints
+    const pts = line.stations.map(s=>new THREE.Vector3(s.x*SCALE, STATION_DEPTH, s.z*SCALE));
+    const curve = new THREE.CatmullRomCurve3(pts.concat(pts[0]));
+    line.curve = curve;
+    // tube
+    const tube = new THREE.Mesh(new THREE.TubeGeometry(curve, 120, 3*SCALE, 8, true),
+                               new THREE.MeshStandardMaterial({color:0x222233, transparent:true, opacity:0.95}));
+    trackGroup.add(tube);
+    const railPts = curve.getPoints(200);
+    const geom = new THREE.BufferGeometry().setFromPoints(railPts);
+    trackGroup.add(new THREE.Line(geom, new THREE.LineBasicMaterial({color:line.color})));
+    // stations
+    for(const s of line.stations){
+      const px = s.x * SCALE, pz = s.z * SCALE;
+      const platform = new THREE.Mesh(new THREE.BoxGeometry(6*SCALE,0.8,2*SCALE), new THREE.MeshStandardMaterial({color:0x999999}));
+      platform.position.set(px, STATION_DEPTH, pz); stationGroup.add(platform);
+      const sign = textSprite(s.en, s.hi); sign.position.set(px, STATION_DEPTH+1.6, pz+1.0*SCALE); stationGroup.add(sign);
+      s._platform = platform; s._sign = sign;
+      // entrance on surface
+      const ent = new THREE.Mesh(new THREE.BoxGeometry(2*SCALE,0.6,2*SCALE), new THREE.MeshStandardMaterial({color:0x222222}));
+      ent.position.set(px,0.3,pz); scene.add(ent);
+    }
+  }
+}
+buildStationsAndTracks();
+
+// ---------------- Trains ----------------
+const trains = [];
+function spawnTrains(){
+  for(const line of lines){
+    line.trains = [];
+    const count = (line.id==='City')?2:1;
+    for(let i=0;i<count;i++){
+      const car = new THREE.Group();
+      const body = new THREE.Mesh(new THREE.BoxGeometry(2*SCALE,1.4,1.4*SCALE), new THREE.MeshStandardMaterial({color:line.color}));
+      body.position.y = STATION_DEPTH+0.8; car.add(body);
+      scene.add(car);
+      const tr = {line, group:car, t: (i/count)*0.4, speed: TRAIN_SPEED, state:'moving', doorOpen:false};
+      line.trains.push(tr); trains.push(tr);
+    }
+  }
+}
+spawnTrains();
+
+// ---------------- Interaction: pick & board ----------------
+function findNearbyStation(position, maxd=3*SCALE){
+  let best=null, bd=Infinity;
+  for(const line of lines) for(const s of line.stations){
+    const d = position.distanceTo(new THREE.Vector3(s.x*SCALE, STATION_DEPTH+1, s.z*SCALE));
+    if(d < bd){ bd=d; best=s; }
+  }
+  return bd<=maxd?best:null;
+}
+function findTrainAtStation(station){
+  for(const line of lines) for(const tr of line.trains){
+    const pos = line.curve.getPointAt(tr.t % 1);
+    const d = Math.hypot(pos.x - station.x*SCALE, pos.z - station.z*SCALE);
+    if(d < 1.4*SCALE) return tr;
+  }
+  return null;
+}
+
+// ---------------- Player & controls ----------------
+const player = controls.getObject();
+controls.getObject().position.set(0,6,SCALE*WORLD_D+6);
+let velocity = new THREE.Vector3();
+const keys = {};
+window.addEventListener('keydown', e=> keys[e.code]=true);
+window.addEventListener('keyup', e=> keys[e.code]=false);
+
+window.addEventListener('keydown', e=>{
+  if(e.key==='e' || e.key==='E'){
+    // try to board if near station
+    const st = findNearbyStation(player.position, 3*SCALE);
+    if(st){
+      const tr = findTrainAtStation(st);
+      if(tr && tr.state==='stopped' && tr.doorOpen){
+        // attach player to train for riding
+        tr.group.add(player); player.position.set(0,0.9,0); setMsg('Boarded train — press E to exit at station');
+      } else setMsg('No stopped train at platform');
+    } else setMsg('Not at a platform');
+  }
+});
+
+// ---------------- Minimap & ETA ----------------
+const map = document.getElementById('map'); const mctx = map.getContext('2d'); let mapMode=0;
+window.addEventListener('keydown', e=>{ if(e.code==='Digit1') mapMode=0; if(e.code==='Digit2') mapMode=1; if(e.code==='Digit3') mapMode=2; });
+
+// ---------------- Update loop ----------------
+let last = performance.now();
+function update(){
+  const now = performance.now(); const dt = Math.min(0.05, (now-last)/1000); last = now;
+
+  // player movement when pointer locked and not parented to a train
+  if(controls.isLocked && player.parent !== scene){
+    const forward = (keys['KeyW']?1:0) - (keys['KeyS']?1:0);
+    const strafe  = (keys['KeyD']?1:0) - (keys['KeyA']?1:0);
+    const dir = new THREE.Vector3(); camera.getWorldDirection(dir); dir.y=0; dir.normalize();
+    const right = new THREE.Vector3().crossVectors(new THREE.Vector3(0,1,0), dir).normalize();
+    const move = new THREE.Vector3();
+    move.add(dir.multiplyScalar(forward)); move.add(right.multiplyScalar(strafe));
+    if(move.lengthSq()>0) { move.normalize().multiplyScalar(6*dt); player.position.add(move); }
+    // gravity/jump minimal
+    if(keys['Space'] && Math.abs(player.position.y - (6))<0.6) player.position.y += 4*dt;
+  }
+
+  // trains movement
+  trains.forEach(tr=>{
+    const curveLen = tr.line.curve.getLength();
+    // move normally; braking logic when near station
+    const pos = tr.line.curve.getPointAt(tr.t % 1);
+    let near = null;
+    for(const s of tr.line.stations){ if(pos.distanceTo(new THREE.Vector3(s.x*SCALE, STATION_DEPTH, s.z*SCALE)) < 1.2*SCALE){ near = s; break; } }
+    if(near){
+      if(tr.state==='moving'){ tr.state='stopping'; tr.stopTimer=0.6; }
+      if(tr.state==='stopping'){ tr.stopTimer -= dt; tr.speed = Math.max(0.6, tr.speed*0.6); if(tr.stopTimer<=0){ tr.state='stopped'; tr.dwell = 1.5 + Math.random()*2.5; tr.doorOpen=true; tr.speed=0; } }
+      else if(tr.state==='stopped'){ tr.dwell -= dt; if(tr.dwell<=0){ tr.doorOpen=false; tr.state='moving'; tr.speed = TRAIN_SPEED; } }
+    } else { tr.t += (tr.speed*dt) / curveLen; if(tr.t>1) tr.t -= 1; }
+    // update group transform
+    const p = tr.line.curve.getPointAt(tr.t % 1);
+    tr.group.position.copy(p);
+    const tang = tr.line.curve.getTangentAt(tr.t % 1);
+    tr.group.rotation.y = Math.atan2(tang.x, tang.z);
+  });
+
+  // minimap drawing
+  drawMinimap(); updateETA();
+}
+
+function animate(){
+  requestAnimationFrame(animate);
+  update();
+  renderer.render(scene, camera);
+}
+animate();
+
+// ---------------- UI helpers ----------------
+function setMsg(t){ const el=document.getElementById('msg'); el.textContent=t; setTimeout(()=>el.textContent='Mini Block City + Metro',2200); }
+
+function drawMinimap(){
+  mctx.fillStyle='#071020'; mctx.fillRect(0,0,map.width,map.height);
+  const cx=map.width/2, cy=map.height/2, s=4;
+  for(let li=0; li<lines.length; li++){
+    if(mapMode!==0 && mapMode!==li+1) continue;
+    const ln = lines[li];
+    // stations polyline
+    mctx.beginPath(); ln.stations.forEach((st,i)=>{ const x=cx + st.x*SCALE*s, y=cy + st.z*SCALE*s; if(i===0) mctx.moveTo(x,y); else mctx.lineTo(x,y); }); mctx.closePath();
+    mctx.strokeStyle='#333'; mctx.lineWidth=2; mctx.stroke();
+    ln.stations.forEach(st=>{ const x=cx + st.x*SCALE*s, y=cy + st.z*SCALE*s; mctx.fillStyle='#fff'; mctx.beginPath(); mctx.arc(x,y,3,0,Math.PI*2); mctx.fill(); });
+    ln.trains && ln.trains.forEach(tr=>{ const p=ln.curve.getPointAt(tr.t%1); const tx=cx+p.x*s, ty=cy+p.z*s; mctx.fillStyle = '#'+ln.color.toString(16).padStart(6,'0'); mctx.fillRect(tx-3,ty-3,6,6); });
+  }
+  // player dot
+  let px = player.position.x*4 + map.width/2, py = player.position.z*4 + map.height/2;
+  mctx.fillStyle='#ff0'; mctx.beginPath(); mctx.arc(px,py,3,0,Math.PI*2); mctx.fill();
+}
+
+function updateETA(){
+  // nearest station
+  let nearest=null, nd=1e9;
+  for(const ln of lines) for(const s of ln.stations){
+    const d = player.position.distanceTo(new THREE.Vector3(s.x*SCALE, STATION_DEPTH+1,s.z*SCALE));
+    if(d<nd){ nd=d; nearest=s; }
+  }
+  if(!nearest){ document.getElementById('eta').textContent='Next: —'; return; }
+  // approximate best train
+  let best=Infinity;
+  trains.forEach(tr=>{
+    // approximate distance along curve to nearest
+    let stParam=0, minD=1e9;
+    const n=100; for(let i=0;i<=n;i++){ const t=i/n; const p=tr.line.curve.getPointAt(t); const d=Math.hypot(p.x-nearest.x*SCALE,p.z-nearest.z*SCALE); if(d<minD){minD=d;stParam=t;} }
+    let dtParam = stParam - tr.t; if(dtParam < 0) dtParam += 1;
+    const eta = (dtParam * tr.line.curve.getLength())/Math.max(0.1,tr.speed);
+    if(eta<best) best=eta;
+  });
+  document.getElementById('eta').textContent = best===Infinity ? 'Next: —' : `Next at ${nearest.en}: ${Math.round(best)}s`;
+}
+
+// initialize UI hotbar
+(function buildHotbar(){
+  const hot = document.getElementById('hotbar');
+  ['All','City','Village'].forEach((t,i)=>{ const d=document.createElement('div'); d.className='slot'; d.textContent=t; d.onclick=()=>{ mapMode = i; }; hot.appendChild(d); });
+})();
+
+setMsg('World ready — click to lock and play');
+</script>
+</body>
+</html>
