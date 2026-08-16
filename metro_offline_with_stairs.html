@@ -1,0 +1,245 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>Offline Metro w/ Stairs — City & Village</title>
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<style>
+  html,body{height:100%;margin:0;overflow:hidden;background:#87CEEB;font-family:Arial,Helvetica,sans-serif}
+  #hud{position:absolute;left:12px;top:12px;background:rgba(255,255,255,0.95);padding:8px;border-radius:6px;z-index:20}
+  #hint{position:absolute;left:12px;bottom:12px;background:rgba(0,0,0,0.5);color:#fff;padding:8px;border-radius:6px;z-index:20}
+  #mapWrap{position:absolute;right:12px;top:12px;background:rgba(0,0,0,0.6);padding:6px;border-radius:6px;z-index:20;color:#fff}
+  #hot{position:absolute;left:50%;transform:translateX(-50%);bottom:8px;display:flex;gap:8px;z-index:20}
+</style>
+</head>
+<body>
+  <div id="hud">Click+drag to look • WASD to move • Space jump • E to board/exit • Double-click to recenter</div>
+  <div id="mapWrap"><canvas id="map" width="220" height="220"></canvas><div id="eta" style="color:#fff;margin-top:6px">Next: —</div></div>
+  <div id="hint">Look for tall colored station towers on the surface — walk up to stairs to go down.</div>
+  <div id="hot"></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/three@0.154.0/build/three.min.js"></script>
+
+<script>
+/* Offline single-file metro with visible surface markers and stairs
+   - Save as metro_offline_with_stairs.html and double-click to open.
+   - Click+drag look, WASD move, Space jump, E board/exit.
+   - Two lines: City & Village (Aradhapur & Sikhanjipur included).
+*/
+
+// ---------- Settings ----------
+const SCALE = 2, STATION_DEPTH = -6, TRAIN_SPEED = 5, DT_CAP = 0.05;
+
+// ---------- Scene ----------
+const scene = new THREE.Scene(); scene.background = new THREE.Color(0x9fd6ff);
+const camera = new THREE.PerspectiveCamera(75, innerWidth/innerHeight, 0.1, 1000);
+const renderer = new THREE.WebGLRenderer({antialias:true}); renderer.setSize(innerWidth, innerHeight); document.body.appendChild(renderer.domElement);
+const light = new THREE.AmbientLight(0xffffff,0.8); scene.add(light);
+
+// player holder
+const player = new THREE.Object3D(); player.position.set(0,4,60*SCALE); scene.add(player); player.add(camera); camera.position.set(0,0.8,0);
+
+// surface tiles and big visible towers at station locations
+(function buildSurface(){
+  const group = new THREE.Group(); scene.add(group);
+  const GRID = 40; const tile = 1*SCALE; const roadGap = 6;
+  for(let z=0; z<GRID; z++) for(let x=0; x<GRID; x++){
+    const wx=(x-GRID/2)*tile, wz=(z-GRID/2)*tile;
+    const color = ((x%roadGap===0)||(z%roadGap===0))?0x333333:0x88cc88;
+    const m = new THREE.Mesh(new THREE.BoxGeometry(tile,0.2,tile), new THREE.MeshStandardMaterial({color})); m.position.set(wx,0,wz); group.add(m);
+  }
+})();
+
+// ---------- Network ----------
+const lines = [];
+function station(en, hi, x, z){ return {en, hi, x, z}; }
+(function define(){
+  const City = {id:'City', color:0xd42b28, stations:[]};
+  City.stations.push(station('Central','सेंट्रल',0,0));
+  City.stations.push(station('Market','बाज़ार',6,0));
+  City.stations.push(station('Harbour','हार्बर',10,6));
+  lines.push(City);
+
+  const Village = {id:'Village', color:0x2b60d4, stations:[]};
+  Village.stations.push(station('Central','सेंट्रल',0,0));
+  Village.stations.push(station('Greenfield','ग्रीनफील्ड',5,-8));
+  Village.stations.push(station('Aradhapur','अराधापुर',10,-12));
+  Village.stations.push(station('Sikhanjipur','सिखांजिकपुर',14,-10));
+  lines.push(Village);
+})();
+
+// helper sign
+function makeSign(en,hi,size=1){
+  const c=document.createElement('canvas'); c.width=512; c.height=128; const ctx=c.getContext('2d');
+  ctx.fillStyle='white'; ctx.fillRect(0,0,c.width,c.height); ctx.fillStyle='#000'; ctx.font='34px Arial'; ctx.textAlign='center'; ctx.fillText(en,c.width/2,40); ctx.font='22px Arial'; ctx.fillText(hi,c.width/2,80);
+  const tex=new THREE.CanvasTexture(c); const spr=new THREE.Sprite(new THREE.SpriteMaterial({map:tex})); spr.scale.set(2.5*size,0.7*size,1); return spr;
+}
+
+// stations with big visible towers & stairs
+const stationGroup = new THREE.Group(); scene.add(stationGroup);
+function createStations(){
+  stationGroup.clear();
+  for(const line of lines) for(const s of line.stations){
+    const sx=s.x*SCALE, sz=s.z*SCALE;
+    // tall tower marker (bright color per line)
+    const tower = new THREE.Mesh(new THREE.CylinderGeometry(0.6*SCALE,0.6*SCALE,6*SCALE,12), new THREE.MeshStandardMaterial({color:(lineByStation(s)==='City'?0xd42b28:0x2b60d4)}));
+    tower.position.set(sx,3*SCALE,sz); stationGroup.add(tower);
+    // stairs down — visible slope built into the ground
+    const stairs = new THREE.Mesh(new THREE.BoxGeometry(1.5*SCALE,0.4*SCALE,1.5*SCALE), new THREE.MeshStandardMaterial({color:0x222222}));
+    stairs.position.set(sx,0.5,sz); stationGroup.add(stairs);
+    // sign above
+    const sign = makeSign(s.en, s.hi, 0.8); sign.position.set(sx,6.2*SCALE,sz); stationGroup.add(sign);
+    s._tower = tower; s._stairs = stairs; s._sign = sign;
+  }
+}
+function lineByStation(s){
+  for(const l of lines) if(l.stations.indexOf(s)!==-1) return l.id; return null;
+}
+createStations();
+
+// tracks + tunnels
+const trackGroup = new THREE.Group(); scene.add(trackGroup);
+function buildTracks(){
+  trackGroup.clear();
+  for(const line of lines){
+    const pts = line.stations.map(s=>new THREE.Vector3(s.x*SCALE, STATION_DEPTH, s.z*SCALE));
+    const curve = new THREE.CatmullRomCurve3(pts.concat(pts[0]));
+    line.curve = curve;
+    const tube = new THREE.Mesh(new THREE.TubeGeometry(curve,120,3*SCALE,8,true), new THREE.MeshStandardMaterial({color:0x222233, transparent:true, opacity:0.95}));
+    trackGroup.add(tube);
+    const ptsline = curve.getPoints(200);
+    const geom = new THREE.BufferGeometry().setFromPoints(ptsline);
+    trackGroup.add(new THREE.Line(geom, new THREE.LineBasicMaterial({color:line.color})));
+  }
+}
+buildTracks();
+
+// trains
+const trains = [];
+function spawnTrains(){
+  for(const line of lines){
+    line.trains=[];
+    const cnt = (line.id==='City')?2:1;
+    for(let i=0;i<cnt;i++){
+      const g = new THREE.Group();
+      const body = new THREE.Mesh(new THREE.BoxGeometry(2.4*SCALE,1.4,1.4*SCALE), new THREE.MeshStandardMaterial({color:line.color}));
+      body.position.y = STATION_DEPTH + 0.8; g.add(body); scene.add(g);
+      const tr = {line, group:g, t:(i/cnt)*0.5, speed:TRAIN_SPEED, state:'moving', doorOpen:false}; line.trains.push(tr); trains.push(tr);
+    }
+  }
+}
+spawnTrains();
+
+// find station near player
+function nearestStationToPlayer(maxd=4*SCALE){
+  let best=null, bd=1e9;
+  for(const l of lines) for(const s of l.stations){
+    const d = player.position.distanceTo(new THREE.Vector3(s.x*SCALE, 0, s.z*SCALE));
+    if(d<bd){ bd=d; best=s; }
+  }
+  return bd<=maxd?best:null;
+}
+
+// boarding with E: if at stairs, teleport you down to platform automatically; if train stopped, board
+window.addEventListener('keydown', e=>{
+  if(e.key==='e' || e.key==='E'){
+    const st = nearestStationToPlayer(4*SCALE);
+    if(!st){ setHint('Not at a station entrance. Walk to a tower/stairs.'); return; }
+    // teleport down to platform center
+    player.position.set(st.x*SCALE, STATION_DEPTH + 1.2, st.z*SCALE + 0.8*SCALE);
+    setHint('Teleported to platform. Wait for train and press E again to board.');
+    // second press attempts boarding
+    setTimeout(()=>{ /* no-op */ },100);
+  }
+});
+
+// boarding when on platform & E: attach to train if stopped
+window.addEventListener('keydown', e=>{
+  if(e.key==='e' || e.key==='E'){
+    // check if already parented to a train (i.e., riding)
+    if(player.parent && player.parent.userData && player.parent.userData.isTrain){ // exit
+      const tr = player.parent.userData.ref;
+      // position player at platform exit
+      const pos = tr.line.curve.getPointAt(tr.t%1);
+      scene.add(player); player.position.set(pos.x+2*SCALE, 1.4, pos.z); setHint('You exited the train');
+      return;
+    }
+    // if not parented, try boarding
+    const plat = lines.flatMap(l=>l.stations).find(s => Math.abs(player.position.x - s.x*SCALE) < 2*SCALE && Math.abs(player.position.z - s.z*SCALE) < 2.5*SCALE && Math.abs(player.position.y - (STATION_DEPTH+1.2))<2);
+    if(!plat){ /* not on platform */ return; }
+    // find train at station
+    let found = null;
+    for(const l of lines) for(const tr of l.trains){
+      const pos = l.curve.getPointAt(tr.t%1);
+      if(Math.hypot(pos.x - plat.x*SCALE, pos.z - plat.z*SCALE) < 1.2*SCALE && tr.state==='stopped' && tr.doorOpen){ found = tr; break; }
+    }
+    if(found){ found.group.add(player); player.position.set(0,0.9,0); setHint('Boarded train. Press E to exit on next station.'); }
+    else setHint('No stopped train yet. Wait for one to arrive.');
+  }
+});
+
+// hint helper
+function setHint(t){ const el = document.getElementById('hint'); el.textContent = t; setTimeout(()=>el.textContent='Look for tall colored station towers on the surface — walk up to stairs to go down.',3500); }
+
+// minimap draw
+const map = document.getElementById('map'); const mctx = map.getContext('2d'); let mapMode=0;
+window.addEventListener('keydown', e=>{ if(e.key==='1') mapMode=0; if(e.key==='2') mapMode=1; if(e.key==='3') mapMode=2; });
+
+function drawMinimap(){
+  mctx.fillStyle='#071020'; mctx.fillRect(0,0,map.width,map.height);
+  const cx=map.width/2, cy=map.height/2, s=3.5;
+  for(let i=0;i<lines.length;i++){
+    if(mapMode!==0 && mapMode!==i+1) continue;
+    const ln = lines[i]; ctx.strokeStyle='#444'; ctx.beginPath();
+    ln.stations.forEach((st,idx)=>{ const x=cx+st.x*SCALE*s, y=cy+st.z*SCALE*s; idx===0?ctx.moveTo(x,y):ctx.lineTo(x,y); }); ctx.closePath(); ctx.stroke();
+    ln.stations.forEach(st=>{ const x=cx+st.x*SCALE*s, y=cy+st.z*SCALE*s; ctx.fillStyle='#fff'; ctx.beginPath(); ctx.arc(x,y,3,0,Math.PI*2); ctx.fill(); });
+    ln.trains.forEach(tr=>{ const p=ln.curve.getPointAt(tr.t%1); const tx=cx+p.x*s, ty=cy+p.z*s; ctx.fillStyle = '#'+ln.color.toString(16).padStart(6,'0'); ctx.fillRect(tx-3,ty-3,6,6); });
+  }
+  const px = cx+player.position.x*3.5, py = cy+player.position.z*3.5; mctx.fillStyle='#ff0'; mctx.beginPath(); mctx.arc(px,py,4,0,Math.PI*2); mctx.fill();
+}
+
+// trains update
+let last = performance.now();
+function update(){
+  const now = performance.now(); const dt = Math.min(DT_CAP, (now-last)/1000); last=now;
+  for(const line of lines){
+    const curve = line.curve; const clen = curve.getLength();
+    for(const tr of line.trains){
+      // movement logic
+      const p = curve.getPointAt(tr.t%1);
+      let near = null;
+      for(const s of line.stations) if(Math.hypot(p.x - s.x*SCALE, p.z - s.z*SCALE) < 1.2*SCALE) { near=s; break; }
+      if(near){
+        if(tr.state==='moving'){ tr.state='stopping'; tr.stopTimer=0.6; }
+        if(tr.state==='stopping'){ tr.stopTimer -= dt; tr.speed = Math.max(0.6, tr.speed*0.6); if(tr.stopTimer<=0){ tr.state='stopped'; tr.dwell=2+Math.random()*3; tr.doorOpen=true; tr.speed=0; } }
+        else if(tr.state==='stopped'){ tr.dwell -= dt; if(tr.dwell<=0){ tr.doorOpen=false; tr.state='accelerating'; tr.accelTimer=0.5; tr.speed=1.0; } }
+        else if(tr.state==='accelerating'){ tr.accelTimer -= dt; tr.speed = Math.min(TRAIN_SPEED, tr.speed + 6*dt); if(tr.accelTimer<=0) tr.state='moving'; }
+      } else {
+        tr.t += (tr.speed*dt)/clen; if(tr.t>1) tr.t-=1;
+      }
+      const pnew = curve.getPointAt(tr.t%1); tr.group.position.copy(pnew); const tang = curve.getTangentAt(tr.t%1); tr.group.rotation.y = Math.atan2(tang.x,tang.z);
+    }
+  }
+  drawMinimap(); updateETA();
+}
+
+function animate(){ requestAnimationFrame(animate); update(); renderer.render(scene,camera); }
+animate();
+
+// ----- Initialize tracks & trains & station meshes -----
+function build(){
+  for(const line of lines){
+    const pts = line.stations.map(s=>new THREE.Vector3(s.x*SCALE, STATION_DEPTH, s.z*SCALE));
+    line.curve = new THREE.CatmullRomCurve3(pts.concat(pts[0]));
+    const tube = new THREE.Mesh(new THREE.TubeGeometry(line.curve,120,3*SCALE,8,true), new THREE.MeshStandardMaterial({color:0x222233,opacity:0.95,transparent:true}));
+    scene.add(tube);
+  }
+  // create station meshes (already placed) and spawn trains
+  spawnTrains();
+  // UI: hotbar
+  const hot = document.getElementById('hot'); ['All','City','Village'].forEach((t,i)=>{ const d=document.createElement('div'); d.className='slot'; d.textContent=t; d.onclick=()=>{ mapMode = i; }; hot.appendChild(d); });
+}
+build();
+</script>
+</body>
+</html>
